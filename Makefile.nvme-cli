@@ -1,0 +1,38 @@
+LIBNVME_PATCHES = \
+	$(CURDIR)/patches/libnvme/0001-mi-Add-UNIX-domain-socket-transport.patch
+
+NVME_CLI_SRCREV = 468e60f442da1aa20b048551f520d3ffb7564d0f
+NVME_CLI_PATCHES = \
+	$(CURDIR)/patches/nvme-cli/0001-nvme-Add-support-for-MI-UNIX-domain-sockets.patch \
+	$(CURDIR)/patches/nvme-cli/0002-wip-create_ns-Switch-to-nvme_cli_identify_ctrl.patch
+
+.PHONY: clean-nvme-cli
+clean-nvme-cli:
+	$(MAKE) -C nvme-cli -f $(CURDIR)/overlay/nvme-cli/Makefile clean
+
+.stamp.nvme-cli-fetch: Makefile.nvme-cli
+	[ -d nvme-cli ] || git clone https://github.com/linux-nvme/nvme-cli
+	touch $@
+
+.stamp.nvme-cli-prepare: .stamp.nvme-cli-fetch $(NVME_CLI_PATCHES) $(LIBNVME_PATCHES)
+	git -C nvme-cli am --abort --quiet || true
+	git -C nvme-cli/subprojects/libnvme am --abort --quiet || true
+	git -C nvme-cli switch --detach $(NVME_CLI_SRCREV)
+	$(MAKE) -C nvme-cli -f $(CURDIR)/overlay/nvme-cli/Makefile prepare
+	git -C nvme-cli am $(NVME_CLI_PATCHES)
+	git -C nvme-cli/subprojects/libnvme am $(LIBNVME_PATCHES)
+	touch $@
+
+.stamp.nvme-cli-configure: .stamp.nvme-cli-prepare
+	$(MAKE) -C nvme-cli -f $(CURDIR)/overlay/nvme-cli/Makefile configure
+	touch $@
+
+.stamp.nvme-cli-build: .stamp.nvme-cli-configure
+	$(MAKE) -C nvme-cli -f $(CURDIR)/overlay/nvme-cli/Makefile build
+	touch $@
+
+.stamp.nvme-cli-install: .stamp.nvme-cli-build
+	$(MAKE) -C nvme-cli -f $(CURDIR)/overlay/nvme-cli/Makefile install SYSROOT=$(CAFE_SYSROOT)
+	touch $@
+
+$(NVME): .stamp.nvme-cli-install

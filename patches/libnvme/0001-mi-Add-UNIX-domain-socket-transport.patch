@@ -1,0 +1,384 @@
+From 7166b8b2c67d7626eb535f897e304f2a172d89dd Mon Sep 17 00:00:00 2001
+From: Andrew Jeffery <andrew@codeconstruct.com.au>
+Date: Mon, 4 Aug 2025 13:39:04 +0930
+Subject: [PATCH] mi: Add UNIX domain socket transport
+
+Signed-off-by: Andrew Jeffery <andrew@codeconstruct.com.au>
+---
+ src/libnvme-mi.map |   2 +
+ src/meson.build    |   1 +
+ src/nvme/mi-unix.c | 321 +++++++++++++++++++++++++++++++++++++++++++++
+ src/nvme/mi.h      |   5 +
+ 4 files changed, 329 insertions(+)
+ create mode 100644 src/nvme/mi-unix.c
+
+diff --git a/src/libnvme-mi.map b/src/libnvme-mi.map
+index afc4ce94100c..9b52a171f5e1 100644
+--- a/src/libnvme-mi.map
++++ b/src/libnvme-mi.map
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
+ LIBNVME_MI_UNRELEASED {
++	global:
++		nvme_mi_open_unix;
+ };
+ 
+ LIBNVME_MI_1_15 {
+diff --git a/src/meson.build b/src/meson.build
+index ca27187fae24..1c6db16963e2 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -23,6 +23,7 @@ mi_sources = [
+     'nvme/log.c',
+     'nvme/mi.c',
+     'nvme/mi-mctp.c',
++    'nvme/mi-unix.c',
+ ]
+ 
+ if json_c_dep.found()
+diff --git a/src/nvme/mi-unix.c b/src/nvme/mi-unix.c
+new file mode 100644
+index 000000000000..df68ccc56857
+--- /dev/null
++++ b/src/nvme/mi-unix.c
+@@ -0,0 +1,321 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++/*
++ * This file is part of libnvme.
++ * Copyright (c) 2025 Code Construct Pty Ltd
++ *
++ * Authors: Andrew Jeffery <andrew@codeconstruct.com.au>
++ */
++#include "ccan/endian/endian.h"
++#include "private.h"
++#include "log.h"
++#include "mi.h"
++#include <inttypes.h>
++#include <stdlib.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++struct nvme_mi_transport_unix {
++  struct sockaddr_un sun;
++  size_t sun_size;
++  int sd;
++  void *resp_buf;
++  size_t resp_buf_size;
++};
++
++static const struct nvme_mi_transport nvme_mi_transport_unix;
++
++static int nvme_mi_unix_submit(struct nvme_mi_ep *ep,
++			       struct nvme_mi_req *req,
++			       struct nvme_mi_resp *resp)
++{
++  ssize_t len, resp_len, resp_hdr_len, resp_data_len;
++  struct nvme_mi_transport_unix *tun;
++  struct msghdr req_msg, resp_msg;
++  struct iovec resp_iov[1] = {0};
++  struct iovec req_iov[5] = {0};
++	struct pollfd pollfds[1];
++  struct sockaddr_un addr;
++  __le32 frame_version = 0;
++  __le32 frame_length = 0;
++  size_t accumulator = 0;
++  int errno_save;
++  int i, timeout;
++  __le32 mic;
++  int rc;
++
++  if (ep->transport != &nvme_mi_transport_unix) {
++    errno = EINVAL;
++    return -1;
++  }
++
++  if (resp->hdr_len < sizeof(struct nvme_mi_msg_resp)) {
++    errno = EINVAL;
++    return -1;
++  }
++
++  tun = ep->transport_data;
++  addr = tun->sun;
++
++  i = 0;
++  req_iov[i].iov_base = &frame_version;
++  req_iov[i].iov_len = sizeof(frame_version);
++  i++;
++  req_iov[i].iov_base = &frame_length;
++  req_iov[i].iov_len = sizeof(frame_length);
++  i++;
++  req_iov[i].iov_base = req->hdr;
++  req_iov[i].iov_len = req->hdr_len;
++  accumulator += req_iov[i].iov_len;
++  i++;
++
++  if (req->data_len) {
++    req_iov[i].iov_base = req->data;
++    req_iov[i].iov_len = req->data_len;
++    accumulator += req_iov[i].iov_len;
++    i++;
++  }
++
++  mic = cpu_to_le32(req->mic);
++  req_iov[i].iov_base = &mic;
++  req_iov[i].iov_len = sizeof(mic);
++  accumulator += req_iov[i].iov_len;
++  i++;
++
++  memset(&req_msg, 0, sizeof(req_msg));
++  req_msg.msg_name = NULL;
++  req_msg.msg_namelen = 0;
++  req_msg.msg_iov = req_iov;
++  req_msg.msg_iovlen = i;
++  frame_length = cpu_to_le32(accumulator);
++
++  len = sendmsg(tun->sd, &req_msg, 0);
++  if (len < 0) {
++    errno_save = errno;
++		nvme_msg(ep->root, LOG_ERR,
++			 "Failure sending MCTP message: %m\n");
++		errno = errno_save;
++		return -1;
++  }
++
++  resp_len = 4 * 2 + resp->hdr_len + resp->data_len + sizeof(mic);
++  if (resp_len > tun->resp_buf_size) {
++    void *tmp = realloc(tun->resp_buf, resp_len);
++    if (!tmp) {
++      errno_save = errno;
++      nvme_msg(ep->root, LOG_ERR, "Failure allocating response buffer: %m\n");
++      errno = errno_save;
++      return -1;
++    }
++    tun->resp_buf = tmp;
++    tun->resp_buf_size = resp_len;
++  }
++
++  resp_iov[0].iov_base = tun->resp_buf;
++  resp_iov[0].iov_len = resp_len;
++
++  memset(&resp_msg, 0, sizeof(resp_msg));
++  resp_msg.msg_name = &addr;
++  resp_msg.msg_namelen = sizeof(addr);
++  resp_msg.msg_iov = resp_iov;
++  resp_msg.msg_iovlen = 1;
++  pollfds[0].fd = tun->sd;
++  pollfds[0].events = POLLIN;
++  timeout = ep->timeout ?: -1;
++
++retry:
++  rc = poll(pollfds, 1, timeout);
++  if (rc < 0) {
++    if (errno == EINTR)
++      goto retry;
++    errno_save = errno;
++    nvme_msg(ep->root, LOG_ERR, "Failed polling on UNIX domain socket: %m\n");
++    errno = errno_save;
++    return -1;
++  }
++
++  if (rc == 0) {
++    nvme_msg(ep->root, LOG_DEBUG, "Timeout on UNIX domain socket\n");
++    errno = ETIMEDOUT;
++    return -1;
++  }
++
++  rc = -1;
++  len = recvmsg(tun->sd, &resp_msg, MSG_DONTWAIT);
++  if (len < 0) {
++    errno_save = errno;
++    nvme_msg(ep->root, LOG_ERR, "Failure receiving message on UNIX domain socket: %m\n");
++    errno = errno_save;
++    return -1;
++  }
++
++  if (len == 0) {
++    nvme_msg(ep->root, LOG_WARNING, "No data from device\n");
++    errno = EIO;
++    return -1;
++  }
++
++  if (len < 16 + sizeof(mic)) {
++    nvme_msg(ep->root, LOG_ERR, "Invalid device response: too short (%zd bytes, needed %zd)\n", len, 8 + sizeof(mic));
++    errno = EPROTO;
++    return -1;
++  }
++
++  memcpy(&frame_version, tun->resp_buf, sizeof(frame_version));
++  if (frame_version != 0) {
++    nvme_msg(ep->root, LOG_ERR, "Frame version mismatch: Expected 0, found %#08" PRIx32 "\n", frame_version);
++    errno = EPROTO;
++    return -1;
++  }
++
++  memcpy(&frame_length, tun->resp_buf + sizeof(frame_version), sizeof(frame_length));
++  accumulator = (size_t)le32_to_cpu(frame_length);
++  if (accumulator != len - 8) {
++    nvme_msg(ep->root, LOG_ERR, "Bad frame length\n");
++    errno = EPROTO;
++    return -1;
++  }
++
++  memcpy(&mic, tun->resp_buf + len - sizeof(mic), sizeof(mic));
++  static_assert(sizeof(mic) < SSIZE_MAX, "Invalid MIC size");
++  len -= (ssize_t)sizeof(mic);
++
++  /* TODO: MPR, see src/nvme/mi-mctp.c */
++
++  resp_hdr_len = resp->hdr_len;
++  if (resp_hdr_len > len)
++    resp_hdr_len = len;
++  memcpy(resp->hdr, tun->resp_buf + 8, resp_hdr_len);
++  resp->hdr_len = resp_hdr_len;
++  len -= resp_hdr_len;
++
++  resp_data_len = resp->data_len;
++  if (resp_data_len > len)
++    resp_data_len = len;
++  memcpy(resp->data, tun->resp_buf + 8 + resp_hdr_len, resp_data_len);
++  resp->data_len = resp_data_len;
++
++  resp->mic = le32_to_cpu(mic);
++
++  return 0;
++}
++
++static void nvme_mi_unix_close(struct nvme_mi_ep *ep)
++{
++  struct nvme_mi_transport_unix *tun;
++
++  if (ep->transport != &nvme_mi_transport_unix)
++    return;
++
++  tun = ep->transport_data;
++  close(tun->sd);
++  free(tun->resp_buf);
++}
++
++static int nvme_mi_unix_desc_ep(struct nvme_mi_ep *ep, char *buf, size_t len)
++{
++  struct nvme_mi_transport_unix *tun;
++  struct sockaddr_un *addr;
++
++  if (ep->transport != &nvme_mi_transport_unix) {
++    errno = EINVAL;
++    return -1;
++  }
++
++  tun = ep->transport_data;
++  addr = &tun->sun;
++
++  if (addr->sun_path[0] == '\0') {
++    snprintf(buf, len, "@%s", &addr->sun_path[1]);
++  } else {
++    snprintf(buf, len, "%s", &addr->sun_path[0]);
++  }
++
++  return 0;
++}
++
++static const struct nvme_mi_transport nvme_mi_transport_unix = {
++  .name = "unix",
++  .mic_enabled = true,
++  .submit = nvme_mi_unix_submit,
++  .close = nvme_mi_unix_close,
++  .desc_ep = nvme_mi_unix_desc_ep,
++};
++
++nvme_mi_ep_t nvme_mi_open_unix(nvme_root_t root, const char *name)
++{
++  struct nvme_mi_transport_unix *tun;
++  struct sockaddr_un *addr;
++  int errno_save = errno;
++  struct nvme_mi_ep *ep;
++  int rc;
++
++  ep = nvme_mi_init_ep(root);
++  if (!ep) {
++    return NULL;
++  }
++
++  tun = malloc(sizeof(*tun));
++  if (!tun) {
++    errno_save = errno;
++    goto err_close_ep;
++  }
++
++  memset(tun, 0, sizeof(*tun));
++  tun->sd = -1;
++
++  addr = &tun->sun;
++  addr->sun_family = AF_UNIX;
++
++  // Setup path
++  strncpy(addr->sun_path, name, sizeof(addr->sun_path));
++  addr->sun_path[sizeof(addr->sun_path) - 1] = '\0';
++  if (strcmp(addr->sun_path, name))
++    goto err_close_ep;
++
++  tun->sun_size = offsetof(struct sockaddr_un, sun_path) + strlen(addr->sun_path);
++
++  if (addr->sun_path[0] == '@')
++    addr->sun_path[0] = '\0';
++
++  tun->resp_buf_size = 4096;
++  tun->resp_buf = malloc(tun->resp_buf_size);
++  if (!tun->resp_buf) {
++    errno_save = errno;
++    goto err_free_sun;
++  }
++
++	tun->sd = socket(AF_UNIX, SOCK_STREAM, 0);
++	if (tun->sd < 0) {
++	  errno_save = errno;
++	  goto err_free_resp_buf;
++	}
++
++	rc = connect(tun->sd, addr, tun->sun_size);
++	if (rc < 0) {
++	  errno_save = errno;
++	  goto err_close_sd;
++	}
++
++	ep->transport = &nvme_mi_transport_unix;
++	ep->transport_data = tun;
++
++	/* Assuming an i2c transport at 100kHz, smallest MTU (64+4). Given
++	 * a worst-case clock stretch, and largest-sized packets, we can
++	 * expect up to 1.6s per command/response pair. Allowing for a
++	 * retry or two (handled by lower layers), 5s is a reasonable timeout.
++	 */
++	ep->timeout = 5000;
++
++	return ep;
++
++err_close_sd:
++  close(tun->sd);
++err_free_resp_buf:
++  free(tun->resp_buf);
++err_free_sun:
++  free(tun);
++err_close_ep:
++  errno = errno_save;
++  return NULL;
++}
+diff --git a/src/nvme/mi.h b/src/nvme/mi.h
+index 52190636ddd8..3444e780cb07 100644
+--- a/src/nvme/mi.h
++++ b/src/nvme/mi.h
+@@ -872,6 +872,11 @@ nvme_mi_ctrl_t nvme_mi_next_ctrl(nvme_mi_ep_t ep, nvme_mi_ctrl_t c);
+  */
+ nvme_mi_ep_t nvme_mi_open_mctp(nvme_root_t root, unsigned int netid, uint8_t eid);
+ 
++/**
++ * TODO
++ */
++nvme_mi_ep_t nvme_mi_open_unix(nvme_root_t root, const char *name);
++
+ /**
+  * nvme_mi_aem_open() - Prepare an existing endpoint to receive AEMs
+  * @ep: Endpoint to configure for AEMs
+-- 
+2.39.5
+

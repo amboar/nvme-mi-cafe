@@ -1,0 +1,28 @@
+From f239db641c4cda3c160b3b5f4051762245cd65b0 Mon Sep 17 00:00:00 2001
+From: Andrew Jeffery <andrew@codeconstruct.com.au>
+Date: Mon, 18 Aug 2025 14:05:55 +0930
+Subject: [PATCH] wip: create_ns: Switch to nvme_cli_identify_ctrl()
+
+Allow namespace management over MI.
+
+Signed-off-by: Andrew Jeffery <andrew@codeconstruct.com.au>
+---
+ nvme.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/nvme.c b/nvme.c
+index a461fba35023..e01d724a8cad 100644
+--- a/nvme.c
++++ b/nvme.c
+@@ -3457,7 +3457,7 @@ static int create_ns(int argc, char **argv, struct command *cmd, struct plugin *
+ 	if (!id)
+ 		return -ENOMEM;
+ 
+-	err = nvme_identify_ctrl(dev_fd(dev), id);
++	err = nvme_cli_identify_ctrl(dev, id);
+ 	if (err) {
+ 		if (err < 0) {
+ 			nvme_show_error("identify-controller: %s", nvme_strerror(errno));
+-- 
+2.39.5
+

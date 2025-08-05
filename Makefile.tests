@@ -1,0 +1,56 @@
+# Destructive targets are not run by default. Invoke targets at own risk.
+TESTS = \
+	test-attach-ns \
+	test-create-ns \
+	test-ctrl-id-ctrl \
+	test-detach-ns \
+	test-error-log \
+	test-fid-support-effects-log \
+	test-id-ns \
+	test-list-ctrl \
+	test-sanitize-log \
+	test-smart-log \
+	test-supported-log-pages \
+
+DESTRUCTIVE_TESTS = \
+	test-delete-ns \
+	test-format \
+	test-sanitize-block \
+	test-sanitize-overwrite \
+	test-sanitize-crypto \
+	test-sanitize-exit \
+
+NVME_OPTS =
+NVME_ARG_DEV = unix:@nvme-mi-dev
+
+test-attach-ns: NVME_OPTS = --namespace-id=2 --controllers=0
+test-create-ns: NVME_OPTS = --nsze 1024 --block-size=512
+test-delete-ns: NVME_OPTS = --namespace-id=1
+test-detach-ns: NVME_OPTS = --namespace-id=1 --controllers=0
+test-format: NVME_OPTS = --namespace-id=1 --lbaf=0 --force
+test-id-ns: NVME_OPTS = --namespace-id=1
+
+test-ctrl-%: NVME_ARG_DEV = unix:@nvme-mi-dev:0
+
+test-ctrl-% test-%: $(NVME) $(NVME_MI_UNIX)
+	RUST_BACKTRACE=1 $(NVME_MI_UNIX) & NVME_MI_UNIX_PID=$$! ; \
+	until socat -u FILE:/dev/null ABSTRACT-CONNECT:nvme-mi-dev ; do sleep 1 ; done ; \
+	LD_LIBRARY_PATH=$(CAFE_SYSROOT)/lib/x86_64-linux-gnu $(STRACE) $(GDB) $(NVME) $* $(NVME_OPTS) $(NVME_ARG_DEV) ; \
+	CAFE_TEST_RESULT=$$? ; \
+	kill $${NVME_MI_UNIX_PID} ; \
+	exit $${CAFE_TEST_RESULT}
+
+test-sanitize-block: NVME_OPTS = --sanact=2
+test-sanitize-overwrite: NVME_OPTS = --sanact=3
+test-sanitize-crypto: NVME_OPTS = --sanact=4
+test-sanitize-exit: NVME_OPTS = --sanact=5
+
+test-sanitize-%: $(NVME) $(NVME_MI_UNIX)
+	RUST_BACKTRACE=1 $(NVME_MI_UNIX) & NVME_MI_UNIX_PID=$$! ; \
+	until socat -u FILE:/dev/null ABSTRACT-CONNECT:nvme-mi-dev ; do sleep 1 ; done ; \
+	LD_LIBRARY_PATH=$(CAFE_SYSROOT)/lib/x86_64-linux-gnu $(STRACE) $(GDB) $(NVME) sanitize-log $(NVME_ARG_DEV) ; \
+	LD_LIBRARY_PATH=$(CAFE_SYSROOT)/lib/x86_64-linux-gnu $(STRACE) $(GDB) $(NVME) sanitize $(NVME_OPTS) $(NVME_ARG_DEV) ; \
+	LD_LIBRARY_PATH=$(CAFE_SYSROOT)/lib/x86_64-linux-gnu $(STRACE) $(GDB) $(NVME) sanitize-log $(NVME_ARG_DEV) ; \
+	CAFE_TEST_RESULT=$$? ; \
+	kill $${NVME_MI_UNIX_PID} ; \
+	exit $${CAFE_TEST_RESULT}

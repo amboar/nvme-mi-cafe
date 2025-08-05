@@ -1,0 +1,14 @@
+.PHONY: clean-nvme-mi-unix
+clean-nvme-mi-unix:
+	$(MAKE) -C nvme-mi-unix clean
+
+.PHONY: update-nvme-mi-unix
+update-nvme-mi-unix:
+	$(RM) .stamp.nvme-mi-unix-install
+	$(MAKE) $(NVME_MI_UNIX)
+
+.stamp.nvme-mi-unix-install: $(CAFE_SYSROOT) nvme-mi-unix
+	$(MAKE) -C nvme-mi-unix install SYSROOT=$(CAFE_SYSROOT)
+	touch $@
+
+$(NVME_MI_UNIX): .stamp.nvme-mi-unix-install

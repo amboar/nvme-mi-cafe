@@ -1,0 +1,128 @@
+From d4998e66484ab6b48e5465be82598f340302e569 Mon Sep 17 00:00:00 2001
+From: Andrew Jeffery <andrew@codeconstruct.com.au>
+Date: Mon, 4 Aug 2025 14:11:05 +0930
+Subject: [PATCH] nvme: Add support for MI UNIX domain sockets
+
+Signed-off-by: Andrew Jeffery <andrew@codeconstruct.com.au>
+---
+ nvme.c | 76 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 74 insertions(+), 2 deletions(-)
+
+diff --git a/nvme.c b/nvme.c
+index 27dac37b8bcf..a461fba35023 100644
+--- a/nvme.c
++++ b/nvme.c
+@@ -25,6 +25,7 @@
+  * This program uses NVMe IOCTLs to run native nvme commands to a device.
+  */
+ #include "config.h"
++#include "nvme/mi.h"
+ #include "nvme/tree.h"
+ #include "nvme/types.h"
+ #include "util/cleanup.h"
+@@ -389,7 +390,7 @@ err_free:
+ 	return err;
+ }
+ 
+-static int parse_mi_dev(char *dev, unsigned int *net, uint8_t *eid,
++static int parse_mctp_mi_dev(char *dev, unsigned int *net, uint8_t *eid,
+ 			unsigned int *ctrl)
+ {
+ 	int rc;
+@@ -415,7 +416,7 @@ static int open_dev_mi_mctp(struct nvme_dev **devp, char *devstr)
+ 	unsigned char eid;
+ 	int rc;
+ 
+-	rc = parse_mi_dev(devstr, &net, &eid, &ctrl_id);
++	rc = parse_mctp_mi_dev(devstr, &net, &eid, &ctrl_id);
+ 	if (rc) {
+ 		nvme_show_error("invalid device specifier '%s'", devstr);
+ 		return rc;
+@@ -453,6 +454,75 @@ err_free:
+ 	return -1;
+ }
+ 
++static int parse_unix_mi_dev(char *dev, char **path, unsigned int *ctrl)
++{
++	char *sep;
++
++	if (!dev || !path)
++		return -1;
++
++	if (strncmp("unix:", dev, strlen("unix:")))
++		return -1;
++
++	*path = &dev[sizeof("unix:") - 1];
++
++	sep = strchr(*path, ':');
++	if (sep) {
++		/* <path>:<ctrl-id> form */
++		*ctrl = strtoul(sep + 1, NULL, 0);
++		*sep = '\0';
++	} else {
++		/* <path> form */
++		*ctrl = 0;
++	}
++
++	return 0;
++}
++
++static int open_dev_mi_unix(struct nvme_dev **devp, char *devstr)
++{
++	struct nvme_dev *dev;
++	unsigned int ctrl_id;
++	char *path;
++	int rc;
++
++	rc = parse_unix_mi_dev(devstr, &path, &ctrl_id);
++	if (rc) {
++		nvme_show_error("invalid device specifier '%s'", devstr);
++		return rc;
++	}
++
++	dev = calloc(1, sizeof(*dev));
++	if (!dev)
++		return -1;
++
++	dev->type = NVME_DEV_MI;
++	dev->name = path;
++
++	dev->mi.root = nvme_mi_create_root(stderr, LOG_WARNING);
++	if (!dev->mi.root)
++		goto err_free;
++
++	dev->mi.ep = nvme_mi_open_unix(dev->mi.root, path);
++	if (!dev->mi.ep)
++		goto err_free_root;
++
++	dev->mi.ctrl = nvme_mi_init_ctrl(dev->mi.ep, ctrl_id);
++	if (!dev->mi.ctrl)
++		goto err_close_ep;
++
++	*devp = dev;
++	return 0;
++
++err_close_ep:
++	nvme_mi_close(dev->mi.ep);
++err_free_root:
++	nvme_mi_free_root(dev->mi.root);
++err_free:
++	free(dev);
++	return -1;
++}
++
+ static int check_arg_dev(int argc, char **argv)
+ {
+ 	if (optind >= argc) {
+@@ -477,6 +547,8 @@ static int get_dev(struct nvme_dev **dev, int argc, char **argv, int flags)
+ 
+ 	if (!strncmp(devname, "mctp:", strlen("mctp:")))
+ 		ret = open_dev_mi_mctp(dev, devname);
++	else if (!strncmp(devname, "unix:", strlen("unix:")))
++		ret = open_dev_mi_unix(dev, devname);
+ 	else
+ 		ret = open_dev_direct(dev, devname, flags);
+ 
+-- 
+2.39.5
+
